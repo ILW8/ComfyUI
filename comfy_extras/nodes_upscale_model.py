@@ -6,6 +6,7 @@ import comfy.utils
 import folder_paths
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
+import comfy.cli_args
 import comfy.model_management
 import comfy.model_patcher
 import comfy.storage
@@ -82,23 +83,47 @@ class ImageUpscaleWithModel(io.ComfyNode):
 
         in_img = image.movedim(-1,-3).to(device)
 
-        tile = 512
+        use_fp16 = (
+            device.type == "cuda"
+            and model_management.should_use_fp16(device)
+            and getattr(comfy.cli_args.args, "fast", None) is not None
+            and (
+                comfy.cli_args.PerformanceFeature.Fp16Accumulation in comfy.cli_args.args.fast
+                or comfy.cli_args.PerformanceFeature.AutoTune in comfy.cli_args.args.fast
+            )
+        )
+        orig_dtype = next(upscale_model.model.parameters()).dtype
+        if use_fp16:
+            in_img = in_img.half()
+            if orig_dtype != torch.float16:
+                upscale_model.model.half()
+            upscale_model.model.to(memory_format=torch.channels_last)
+
+        tile = 1024 if (use_fp16 and model_management.get_total_memory(device) >= 16 * 1024**3) else 512
         overlap = 32
 
         output_device = comfy.model_management.intermediate_device()
 
         oom = True
-        while oom:
-            try:
-                steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
-                pbar = comfy.utils.ProgressBar(steps)
-                s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.float()), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
-                oom = False
-            except Exception as e:
-                model_management.raise_non_oom(e)
-                tile //= 2
-                if tile < 128:
-                    raise e
+        try:
+            while oom:
+                try:
+                    steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
+                    pbar = comfy.utils.ProgressBar(steps)
+                    if use_fp16:
+                        upscale_fn = lambda a: upscale_model(a.to(dtype=torch.float16, memory_format=torch.channels_last))
+                    else:
+                        upscale_fn = lambda a: upscale_model(a.float())
+                    s = comfy.utils.tiled_scale(in_img, upscale_fn, tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
+                    oom = False
+                except Exception as e:
+                    model_management.raise_non_oom(e)
+                    tile //= 2
+                    if tile < 128:
+                        raise e
+        finally:
+            if use_fp16 and orig_dtype != torch.float16:
+                upscale_model.model.to(dtype=orig_dtype)
 
         s = torch.clamp(s.movedim(-3,-1), min=0, max=1.0).to(comfy.model_management.intermediate_dtype())
 

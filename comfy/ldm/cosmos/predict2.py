@@ -11,11 +11,23 @@ import math
 from .position_embedding import VideoRopePosition3DEmb, LearnablePosEmbAxis
 from torchvision import transforms
 
+import comfy.model_management
+import comfy.model_prefetch
 import comfy.patcher_extension
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 import comfy.ldm.common_dit
 import comfy.ops
 import comfy.quant_ops
+
+
+def _fused_adaln(x: torch.Tensor, norm_layer: nn.Module, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+    if not comfy.model_management.in_training and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if scale.dtype != x.dtype:
+            scale = scale.to(x.dtype)
+        if shift.dtype != x.dtype:
+            shift = shift.to(x.dtype)
+        return comfy.quant_ops.ck.adaln(x, scale, shift, norm_layer.eps)
+    return norm_layer(x) * (1 + scale) + shift
 
 
 # ---------------------- Feed Forward Network -----------------------
@@ -32,7 +44,8 @@ class GPT2FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.layer1(x)
-
+        if not comfy.model_management.in_training and isinstance(self.layer2.weight, comfy.quant_ops.QuantizedTensor):
+            return comfy.ops.linear_input_act(self.layer2, x, "gelu_tanh")
         x = self.activation(x)
         x = self.layer2(x)
         return x
@@ -64,9 +77,14 @@ def torch_attention_op(q_B_S_H_D: torch.Tensor, k_B_S_H_D: torch.Tensor, v_B_S_H
         q_B_S_H_D, k_B_S_H_D, v_B_S_H_D = q_B_S_H_D.take(), k_B_S_H_D.take(), v_B_S_H_D.take()
     in_q_shape = q_B_S_H_D.shape
     in_k_shape = k_B_S_H_D.shape
-    q_B_H_S_D = rearrange(q_B_S_H_D, "b ... h k -> b h ... k").view(in_q_shape[0], in_q_shape[-2], -1, in_q_shape[-1])
-    k_B_H_S_D = rearrange(k_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
-    v_B_H_S_D = rearrange(v_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
+    if q_B_S_H_D.ndim == 4 and k_B_S_H_D.ndim == 4:
+        q_B_H_S_D = q_B_S_H_D.transpose(1, 2)
+        k_B_H_S_D = k_B_S_H_D.transpose(1, 2)
+        v_B_H_S_D = v_B_S_H_D.transpose(1, 2)
+    else:
+        q_B_H_S_D = rearrange(q_B_S_H_D, "b ... h k -> b h ... k").view(in_q_shape[0], in_q_shape[-2], -1, in_q_shape[-1])
+        k_B_H_S_D = rearrange(k_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
+        v_B_H_S_D = rearrange(v_B_S_H_D, "b ... h v -> b h ... v").view(in_k_shape[0], in_k_shape[-2], -1, in_k_shape[-1])
     q_B_H_S_D, k_B_H_S_D, v_B_H_S_D = AttentionTensorContainer(q_B_H_S_D), AttentionTensorContainer(k_B_H_S_D), AttentionTensorContainer(v_B_H_S_D)
     del q_B_S_H_D, k_B_S_H_D, v_B_S_H_D
     return optimized_attention(q_B_H_S_D, k_B_H_S_D, v_B_H_S_D, in_q_shape[-2], skip_reshape=True, preferred_attention=preferred_attention, transformer_options=transformer_options)
@@ -111,6 +129,7 @@ class Attention(nn.Module):
         n_heads: int = 8,
         head_dim: int = 64,
         dropout: float = 0.0,
+        fused_qkv: bool = False,
         device=None,
         dtype=None,
         operations=None,
@@ -122,6 +141,7 @@ class Attention(nn.Module):
             f"{n_heads} heads with a dimension of {head_dim}."
         )
         self.is_selfattn = context_dim is None  # self attention
+        self.fused_qkv = bool(fused_qkv and self.is_selfattn)
 
         context_dim = query_dim if context_dim is None else context_dim
         inner_dim = head_dim * n_heads
@@ -131,13 +151,14 @@ class Attention(nn.Module):
         self.query_dim = query_dim
         self.context_dim = context_dim
 
-        self.q_proj = operations.Linear(query_dim, inner_dim, bias=False, device=device, dtype=dtype)
+        if self.fused_qkv:
+            self.qkv_proj = operations.Linear(query_dim, inner_dim * 3, bias=False, device=device, dtype=dtype)
+        else:
+            self.q_proj = operations.Linear(query_dim, inner_dim, bias=False, device=device, dtype=dtype)
+            self.k_proj = operations.Linear(context_dim, inner_dim, bias=False, device=device, dtype=dtype)
+            self.v_proj = operations.Linear(context_dim, inner_dim, bias=False, device=device, dtype=dtype)
         self.q_norm = operations.RMSNorm(self.head_dim, eps=1e-6, device=device, dtype=dtype)
-
-        self.k_proj = operations.Linear(context_dim, inner_dim, bias=False, device=device, dtype=dtype)
         self.k_norm = operations.RMSNorm(self.head_dim, eps=1e-6, device=device, dtype=dtype)
-
-        self.v_proj = operations.Linear(context_dim, inner_dim, bias=False, device=device, dtype=dtype)
         self.v_norm = nn.Identity()
 
         self.output_proj = operations.Linear(inner_dim, query_dim, bias=False, device=device, dtype=dtype)
@@ -174,13 +195,20 @@ class Attention(nn.Module):
                 v_input = out.get("v", v_input)
                 rope_emb = out.get("pe", rope_emb)
 
-        q = self.q_proj(q_input)
-        k = self.k_proj(k_input)
-        v = self.v_proj(v_input)
-        q, k, v = map(
-            lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
-            (q, k, v),
-        )
+        if self.fused_qkv and q_input is k_input and q_input is v_input:
+            q, k, v = self.qkv_proj(q_input).chunk(3, dim=-1)
+        elif self.fused_qkv:
+            # Fallback if a patch mutated q/k/v inputs separately
+            q = self.qkv_proj(q_input).chunk(3, dim=-1)[0]
+            k = self.qkv_proj(k_input).chunk(3, dim=-1)[1]
+            v = self.qkv_proj(v_input).chunk(3, dim=-1)[2]
+        else:
+            q = self.q_proj(q_input)
+            k = self.k_proj(k_input)
+            v = self.v_proj(v_input)
+        q = q.view(*q.shape[:-1], self.n_heads, self.head_dim)
+        k = k.view(*k.shape[:-1], self.n_heads, self.head_dim)
+        v = v.view(*v.shape[:-1], self.n_heads, self.head_dim)
 
         def apply_norm_and_rotary_pos_emb(
             q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rope_emb: Optional[torch.Tensor]
@@ -435,6 +463,7 @@ class Block(nn.Module):
         mlp_ratio: float = 4.0,
         use_adaln_lora: bool = False,
         adaln_lora_dim: int = 256,
+        fused_qkv: bool = False,
         device=None,
         dtype=None,
         operations=None,
@@ -442,7 +471,7 @@ class Block(nn.Module):
         super().__init__()
         self.x_dim = x_dim
         self.layer_norm_self_attn = operations.LayerNorm(x_dim, elementwise_affine=False, eps=1e-6, device=device, dtype=dtype)
-        self.self_attn = Attention(x_dim, None, num_heads, x_dim // num_heads, device=device, dtype=dtype, operations=operations)
+        self.self_attn = Attention(x_dim, None, num_heads, x_dim // num_heads, fused_qkv=fused_qkv, device=device, dtype=dtype, operations=operations)
 
         self.layer_norm_cross_attn = operations.LayerNorm(x_dim, elementwise_affine=False, eps=1e-6, device=device, dtype=dtype)
         self.cross_attn = Attention(
@@ -508,79 +537,114 @@ class Block(nn.Module):
             ).chunk(3, dim=-1)
             shift_mlp_B_T_D, scale_mlp_B_T_D, gate_mlp_B_T_D = self.adaln_modulation_mlp(emb_B_T_D).chunk(3, dim=-1)
 
+        # Fast 3D path (B, S, D) when T == 1 and flattened by caller; preserves 5D (B, T, H, W, D) for video/external callers.
+        is_flat_3d = (x_B_T_H_W_D.ndim == 3)
+        if is_flat_3d:
+            shift_self_attn = shift_self_attn_B_T_D
+            scale_self_attn = scale_self_attn_B_T_D
+            gate_self_attn = gate_self_attn_B_T_D
+
+            shift_cross_attn = shift_cross_attn_B_T_D
+            scale_cross_attn = scale_cross_attn_B_T_D
+            gate_cross_attn = gate_cross_attn_B_T_D
+
+            shift_mlp = shift_mlp_B_T_D
+            scale_mlp = scale_mlp_B_T_D
+            gate_mlp = gate_mlp_B_T_D
+
+            normalized_x = _fused_adaln(x_B_T_H_W_D, self.layer_norm_self_attn, scale_self_attn, shift_self_attn)
+            if normalized_x.dtype != compute_dtype:
+                normalized_x = normalized_x.to(compute_dtype)
+            result = self.self_attn(
+                normalized_x,
+                None,
+                rope_emb=rope_emb_L_1_1_D,
+                transformer_options=transformer_options,
+            )
+            del normalized_x
+            if comfy.model_management.in_training:
+                x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_self_attn.to(residual_dtype), result.to(residual_dtype))
+            else:
+                x_B_T_H_W_D.addcmul_(gate_self_attn.to(residual_dtype), result.to(residual_dtype))
+            del result
+
+            normalized_x = _fused_adaln(x_B_T_H_W_D, self.layer_norm_cross_attn, scale_cross_attn, shift_cross_attn)
+            if normalized_x.dtype != compute_dtype:
+                normalized_x = normalized_x.to(compute_dtype)
+            result = self.cross_attn(
+                normalized_x,
+                crossattn_emb,
+                rope_emb=rope_emb_L_1_1_D,
+                transformer_options=transformer_options,
+            )
+            del normalized_x
+            if comfy.model_management.in_training:
+                x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_cross_attn.to(residual_dtype), result.to(residual_dtype))
+            else:
+                x_B_T_H_W_D.addcmul_(gate_cross_attn.to(residual_dtype), result.to(residual_dtype))
+            del result
+
+            normalized_x = _fused_adaln(x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp, shift_mlp)
+            if normalized_x.dtype != compute_dtype:
+                normalized_x = normalized_x.to(compute_dtype)
+            patches = transformer_options.get("patches", {})
+            if "mlp_patch" in patches:
+                args = {"x": normalized_x, "transformer_options": transformer_options}
+                for patch in patches["mlp_patch"]:
+                    args = patch(args)
+                normalized_x = args["x"]
+            result = self.mlp(normalized_x)
+            del normalized_x
+            if comfy.model_management.in_training:
+                x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_mlp.to(residual_dtype), result.to(residual_dtype))
+            else:
+                x_B_T_H_W_D.addcmul_(gate_mlp.to(residual_dtype), result.to(residual_dtype))
+            return x_B_T_H_W_D
+
         # Reshape tensors from (B, T, D) to (B, T, 1, 1, D) for broadcasting
-        shift_self_attn_B_T_1_1_D = rearrange(shift_self_attn_B_T_D, "b t d -> b t 1 1 d")
-        scale_self_attn_B_T_1_1_D = rearrange(scale_self_attn_B_T_D, "b t d -> b t 1 1 d")
-        gate_self_attn_B_T_1_1_D = rearrange(gate_self_attn_B_T_D, "b t d -> b t 1 1 d")
+        shift_self_attn_B_T_1_1_D = shift_self_attn_B_T_D[:, :, None, None, :]
+        scale_self_attn_B_T_1_1_D = scale_self_attn_B_T_D[:, :, None, None, :]
+        gate_self_attn_B_T_1_1_D = gate_self_attn_B_T_D[:, :, None, None, :]
 
-        shift_cross_attn_B_T_1_1_D = rearrange(shift_cross_attn_B_T_D, "b t d -> b t 1 1 d")
-        scale_cross_attn_B_T_1_1_D = rearrange(scale_cross_attn_B_T_D, "b t d -> b t 1 1 d")
-        gate_cross_attn_B_T_1_1_D = rearrange(gate_cross_attn_B_T_D, "b t d -> b t 1 1 d")
+        shift_cross_attn_B_T_1_1_D = shift_cross_attn_B_T_D[:, :, None, None, :]
+        scale_cross_attn_B_T_1_1_D = scale_cross_attn_B_T_D[:, :, None, None, :]
+        gate_cross_attn_B_T_1_1_D = gate_cross_attn_B_T_D[:, :, None, None, :]
 
-        shift_mlp_B_T_1_1_D = rearrange(shift_mlp_B_T_D, "b t d -> b t 1 1 d")
-        scale_mlp_B_T_1_1_D = rearrange(scale_mlp_B_T_D, "b t d -> b t 1 1 d")
-        gate_mlp_B_T_1_1_D = rearrange(gate_mlp_B_T_D, "b t d -> b t 1 1 d")
+        shift_mlp_B_T_1_1_D = shift_mlp_B_T_D[:, :, None, None, :]
+        scale_mlp_B_T_1_1_D = scale_mlp_B_T_D[:, :, None, None, :]
+        gate_mlp_B_T_1_1_D = gate_mlp_B_T_D[:, :, None, None, :]
 
         B, T, H, W, D = x_B_T_H_W_D.shape
 
-        def _fn(_x_B_T_H_W_D, _norm_layer, _scale_B_T_1_1_D, _shift_B_T_1_1_D):
-            return _norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D
-
-        normalized_x_B_T_H_W_D = _fn(
+        normalized_x_B_T_H_W_D = _fused_adaln(
             x_B_T_H_W_D,
             self.layer_norm_self_attn,
             scale_self_attn_B_T_1_1_D,
             shift_self_attn_B_T_1_1_D,
         )
-        result_B_T_H_W_D = rearrange(
-            self.self_attn(
-                # normalized_x_B_T_HW_D,
-                rearrange(normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
-                None,
-                rope_emb=rope_emb_L_1_1_D,
-                transformer_options=transformer_options,
-            ),
-            "b (t h w) d -> b t h w d",
-            t=T,
-            h=H,
-            w=W,
-        )
+        result_B_T_H_W_D = self.self_attn(
+            normalized_x_B_T_H_W_D.to(compute_dtype).reshape(B, T * H * W, D),
+            None,
+            rope_emb=rope_emb_L_1_1_D,
+            transformer_options=transformer_options,
+        ).reshape(B, T, H, W, D)
         x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
 
-        def _x_fn(
-            _x_B_T_H_W_D: torch.Tensor,
-            layer_norm_cross_attn: Callable,
-            _scale_cross_attn_B_T_1_1_D: torch.Tensor,
-            _shift_cross_attn_B_T_1_1_D: torch.Tensor,
-            transformer_options: Optional[dict] = {},
-        ) -> torch.Tensor:
-            _normalized_x_B_T_H_W_D = _fn(
-                _x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D
-            )
-            _result_B_T_H_W_D = rearrange(
-                self.cross_attn(
-                    rearrange(_normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
-                    crossattn_emb,
-                    rope_emb=rope_emb_L_1_1_D,
-                    transformer_options=transformer_options,
-                ),
-                "b (t h w) d -> b t h w d",
-                t=T,
-                h=H,
-                w=W,
-            )
-            return _result_B_T_H_W_D
-
-        result_B_T_H_W_D = _x_fn(
+        normalized_x_B_T_H_W_D = _fused_adaln(
             x_B_T_H_W_D,
             self.layer_norm_cross_attn,
             scale_cross_attn_B_T_1_1_D,
             shift_cross_attn_B_T_1_1_D,
-            transformer_options=transformer_options,
         )
+        result_B_T_H_W_D = self.cross_attn(
+            normalized_x_B_T_H_W_D.to(compute_dtype).reshape(B, T * H * W, D),
+            crossattn_emb,
+            rope_emb=rope_emb_L_1_1_D,
+            transformer_options=transformer_options,
+        ).reshape(B, T, H, W, D)
         x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
 
-        normalized_x_B_T_H_W_D = _fn(
+        normalized_x_B_T_H_W_D = _fused_adaln(
             x_B_T_H_W_D,
             self.layer_norm_mlp,
             scale_mlp_B_T_1_1_D,
@@ -665,6 +729,7 @@ class MiniTrainDIT(nn.Module):
         extra_w_extrapolation_ratio: float = 1.0,
         extra_t_extrapolation_ratio: float = 1.0,
         rope_enable_fps_modulation: bool = True,
+        fused_qkv: bool = False,
         image_model=None,
         device=None,
         dtype=None,
@@ -724,6 +789,7 @@ class MiniTrainDIT(nn.Module):
                     mlp_ratio=mlp_ratio,
                     use_adaln_lora=use_adaln_lora,
                     adaln_lora_dim=adaln_lora_dim,
+                    fused_qkv=fused_qkv,
                     device=device, dtype=dtype, operations=operations,
                 )
                 for _ in range(num_blocks)
@@ -917,7 +983,15 @@ class MiniTrainDIT(nn.Module):
         if x_B_T_H_W_D.dtype == torch.float16:
             x_B_T_H_W_D = x_B_T_H_W_D.float()
 
+        B, T, H, W, D = x_B_T_H_W_D.shape
+        use_flat_3d = (T == 1 and extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D is None and "mlp_patch" not in patches)
+        if use_flat_3d:
+            x_B_T_H_W_D = x_B_T_H_W_D.reshape(B, H * W, D).contiguous()
+
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x_B_T_H_W_D.device, transformer_options)
+        comfy.model_prefetch.malloc_graph_begin(x_B_T_H_W_D.device)
         for block_index, block in enumerate(self.blocks):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, block, t_embedding_B_T_D.dtype, malloc_scope="block")
             transformer_options["block_index"] = block_index
             x_B_T_H_W_D = block(
                 x_B_T_H_W_D,
@@ -925,6 +999,11 @@ class MiniTrainDIT(nn.Module):
                 crossattn_emb,
                 **block_kwargs,
             )
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, None, malloc_scope="block")
+        comfy.model_prefetch.malloc_graph_end()
+
+        if use_flat_3d:
+            x_B_T_H_W_D = x_B_T_H_W_D.reshape(B, T, H, W, D)
 
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D.to(crossattn_emb.dtype), t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         x_B_C_Tt_Hp_Wp = self.unpatchify(x_B_T_H_W_O)[:, :, :orig_shape[-3], :orig_shape[-2], :orig_shape[-1]]

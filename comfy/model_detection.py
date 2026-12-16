@@ -926,6 +926,7 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["extra_w_extrapolation_ratio"] = 1.0
         dit_config["extra_t_extrapolation_ratio"] = 1.0
         dit_config["rope_enable_fps_modulation"] = False
+        dit_config["fused_qkv"] = '{}blocks.0.self_attn.qkv_proj.weight'.format(key_prefix) in state_dict_keys
 
         return dit_config
 
@@ -1405,6 +1406,10 @@ def model_config_from_unet(state_dict, unet_key_prefix, use_base_if_no_match=Fal
     quant_config = comfy.utils.detect_layer_quantization(state_dict, unet_key_prefix)
     if quant_config:
         model_config.quant_config = quant_config
+        # Quantized Anima/Cosmos uses INT8/INT4 tensor cores directly; keep BF16 activations
+        # instead of FP16+FP32-residual fallback when --fast fp16_accumulation is set.
+        if unet_config.get("image_model") in ("anima", "cosmos_predict2") and torch.bfloat16 in model_config.supported_inference_dtypes:
+            model_config.supported_inference_dtypes = [torch.bfloat16, torch.float32]
         logging.info("Detected mixed precision quantization")
 
     return model_config
