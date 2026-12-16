@@ -257,22 +257,24 @@ class MOSSImage(nn.Module):
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
 
+        # Skip-layer guidance: the listed blocks leave the uncond rows of the batch unchanged.
+        # ComfyUI puts uncond first ([1, 0]), so select the other rows by label, never by position.
+        c_or_u = transformer_options.get("cond_or_uncond") or []
+        slg_skip = (transformer_options.get("slg_uncond_skip") or ()) if 1 in c_or_u else ()
+        slg_keep = [n for n, c in enumerate(c_or_u) if c != 1]
+        if slg_skip and slg_keep:
+            rows = torch.arange(B, device=device).view(len(c_or_u), -1)[slg_keep].flatten()
+            slg_mod = tuple(m[rows] for m in mod)
+            slg_ref = None if ref is None else (ref[0], tuple(m[rows] for m in ref[1]))
+            slg_mask = None if mask is None else mask[rows]
+            slg_labels = {k: [transformer_options[k][n] for n in slg_keep] for k in ("cond_or_uncond", "uuids") if k in transformer_options}
+
         def _run_block(i, block, x_in):
             transformer_options["block_index"] = i
-            slg_skip = transformer_options.get("slg_uncond_skip", None)
-            if slg_skip is not None and i in slg_skip:
-                c_or_u = transformer_options.get("cond_or_uncond", None)
-                if c_or_u == [1]:
-                    return x_in
-                if c_or_u == [0, 1] and x_in.shape[0] % 2 == 0:
-                    # Batched SLG: skip this block ONLY on the uncond half x[n_c:], keeping all other layers B=2 batched!
-                    n_c = x_in.shape[0] // 2
-                    mod_c = tuple(m[:n_c] if m.shape[0] > 1 else m for m in mod)
-                    ref_c = None if ref is None else (ref[0], tuple(m[:n_c] if m.shape[0] > 1 else m for m in ref[1]))
-                    rkv_c = None if ref_kv is None else ref_kv[:n_c, i]
-                    msk_c = None if mask is None else (mask[:n_c] if mask.shape[0] > 1 else mask)
-                    x_c = block(x_in[:n_c].contiguous(), mod_c, pe, transformer_options, ref_c, rkv_c, mask=msk_c)
-                    return torch.cat((x_c, x_in[n_c:]), dim=0)
+            if i in slg_skip:
+                if slg_keep:
+                    x_in[rows] = block(x_in[rows], slg_mod, pe, {**transformer_options, **slg_labels}, slg_ref, None if ref_kv is None else ref_kv[rows, i], mask=slg_mask)
+                return x_in
             if ("single_block", i) in blocks_replace:
                 def block_wrap(args):
                     return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i], mask=mask)}
