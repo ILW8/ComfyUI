@@ -194,15 +194,39 @@ class Anima(MiniTrainDIT):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.llm_adapter = LLMAdapter(device=kwargs.get("device"), dtype=kwargs.get("dtype"), operations=kwargs.get("operations"))
+        self._llm_adapter_cache = {}
 
     def preprocess_text_embeds(self, text_embeds, text_ids, t5xxl_weights=None):
         if text_ids is not None:
+            cache_key = None
+            if not torch.is_grad_enabled() and text_embeds.is_cuda:
+                pos = torch.arange(1, text_ids.shape[-1] + 1, device=text_ids.device, dtype=torch.int64)
+                cache_key = (
+                    tuple(text_embeds.shape),
+                    text_embeds.dtype,
+                    text_embeds.device,
+                    float(text_embeds.float().sum().item()),
+                    float(text_embeds.float().abs().sum().item()),
+                    tuple(text_ids.shape),
+                    int(text_ids.sum().item()),
+                    int((text_ids.to(torch.int64) * pos).sum().item()),
+                    None if t5xxl_weights is None else (tuple(t5xxl_weights.shape), float(t5xxl_weights.float().sum().item())),
+                )
+                cached = self._llm_adapter_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+
             out = self.llm_adapter(text_embeds, text_ids)
             if t5xxl_weights is not None:
                 out = out * t5xxl_weights
 
             if out.shape[1] < 512:
                 out = torch.nn.functional.pad(out, (0, 0, 0, 512 - out.shape[1]))
+
+            if cache_key is not None:
+                if len(self._llm_adapter_cache) >= 4:
+                    self._llm_adapter_cache.clear()
+                self._llm_adapter_cache[cache_key] = out
             return out
         else:
             return text_embeds

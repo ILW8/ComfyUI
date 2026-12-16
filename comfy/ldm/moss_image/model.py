@@ -256,19 +256,55 @@ class MOSSImage(nn.Module):
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
-        comfy.model_prefetch.malloc_graph_begin(device)
-        for i, block in enumerate(self.layers):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
+
+        def _run_block(i, block, x_in):
             transformer_options["block_index"] = i
+            slg_skip = transformer_options.get("slg_uncond_skip", None)
+            if slg_skip is not None and i in slg_skip:
+                c_or_u = transformer_options.get("cond_or_uncond", None)
+                if c_or_u == [1]:
+                    return x_in
+                if c_or_u == [0, 1] and x_in.shape[0] % 2 == 0:
+                    # Batched SLG: skip this block ONLY on the uncond half x[n_c:], keeping all other layers B=2 batched!
+                    n_c = x_in.shape[0] // 2
+                    mod_c = tuple(m[:n_c] if m.shape[0] > 1 else m for m in mod)
+                    ref_c = None if ref is None else (ref[0], tuple(m[:n_c] if m.shape[0] > 1 else m for m in ref[1]))
+                    rkv_c = None if ref_kv is None else ref_kv[:n_c, i]
+                    msk_c = None if mask is None else (mask[:n_c] if mask.shape[0] > 1 else mask)
+                    x_c = block(x_in[:n_c].contiguous(), mod_c, pe, transformer_options, ref_c, rkv_c, mask=msk_c)
+                    return torch.cat((x_c, x_in[n_c:]), dim=0)
             if ("single_block", i) in blocks_replace:
                 def block_wrap(args):
                     return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i], mask=mask)}
-                x = blocks_replace[("single_block", i)]({"img": x, "vec": vec, "mod": mod, "pe": pe, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
+                return blocks_replace[("single_block", i)]({"img": x_in, "vec": vec, "mod": mod, "pe": pe, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
+            return block(x_in, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i], mask=mask)
+
+        fb_cache = transformer_options.get("fb_cache", None)
+        if fb_cache is not None and len(self.layers) > 1 and not comfy.model_management.in_training:
+            x_in_b0 = x.clone()
+            x = _run_block(0, self.layers[0], x)
+            fb_res = fb_cache.try_skip(x_in_b0, x, transformer_options)
+            if fb_res is not None:
+                x = x + fb_res
             else:
-                x = block(x, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i], mask=mask)
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-        comfy.model_prefetch.malloc_graph_end()
+                x_after_b0 = x.clone()
+                prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers[1:]), device, transformer_options)
+                comfy.model_prefetch.malloc_graph_begin(device)
+                for i in range(1, len(self.layers)):
+                    block = self.layers[i]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
+                    x = _run_block(i, block, x)
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+                comfy.model_prefetch.malloc_graph_end()
+                fb_cache.store(x_in_b0, x_after_b0, x, transformer_options)
+        else:
+            prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
+            comfy.model_prefetch.malloc_graph_begin(device)
+            for i, block in enumerate(self.layers):
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
+                x = _run_block(i, block, x)
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+            comfy.model_prefetch.malloc_graph_end()
 
         out = self.final_linear_video(modulated_rms_norm(x[:, :H * W], self.final_norm_video, head_scale, head_shift))
         return out.transpose(1, 2).reshape(B, self.latent_channels, H, W)

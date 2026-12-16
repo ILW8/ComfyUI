@@ -988,19 +988,45 @@ class MiniTrainDIT(nn.Module):
         if use_flat_3d:
             x_B_T_H_W_D = x_B_T_H_W_D.reshape(B, H * W, D).contiguous()
 
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x_B_T_H_W_D.device, transformer_options)
-        comfy.model_prefetch.malloc_graph_begin(x_B_T_H_W_D.device)
-        for block_index, block in enumerate(self.blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, block, t_embedding_B_T_D.dtype, malloc_scope="block")
-            transformer_options["block_index"] = block_index
-            x_B_T_H_W_D = block(
-                x_B_T_H_W_D,
-                t_embedding_B_T_D,
-                crossattn_emb,
-                **block_kwargs,
-            )
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, None, malloc_scope="block")
-        comfy.model_prefetch.malloc_graph_end()
+        fb_cache = transformer_options.get("fb_cache", None)
+        if fb_cache is not None and len(self.blocks) > 1 and not comfy.model_management.in_training:
+            x_in_b0 = x_B_T_H_W_D.clone()
+            transformer_options["block_index"] = 0
+            x_B_T_H_W_D = self.blocks[0](x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, **block_kwargs)
+            fb_res = fb_cache.try_skip(x_in_b0, x_B_T_H_W_D, transformer_options)
+            if fb_res is not None:
+                x_B_T_H_W_D = x_B_T_H_W_D + fb_res
+            else:
+                x_after_b0 = x_B_T_H_W_D.clone()
+                prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks[1:]), x_B_T_H_W_D.device, transformer_options)
+                comfy.model_prefetch.malloc_graph_begin(x_B_T_H_W_D.device)
+                for block_index in range(1, len(self.blocks)):
+                    block = self.blocks[block_index]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, block, t_embedding_B_T_D.dtype, malloc_scope="block")
+                    transformer_options["block_index"] = block_index
+                    x_B_T_H_W_D = block(
+                        x_B_T_H_W_D,
+                        t_embedding_B_T_D,
+                        crossattn_emb,
+                        **block_kwargs,
+                    )
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, None, malloc_scope="block")
+                comfy.model_prefetch.malloc_graph_end()
+                fb_cache.store(x_in_b0, x_after_b0, x_B_T_H_W_D, transformer_options)
+        else:
+            prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x_B_T_H_W_D.device, transformer_options)
+            comfy.model_prefetch.malloc_graph_begin(x_B_T_H_W_D.device)
+            for block_index, block in enumerate(self.blocks):
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, block, t_embedding_B_T_D.dtype, malloc_scope="block")
+                transformer_options["block_index"] = block_index
+                x_B_T_H_W_D = block(
+                    x_B_T_H_W_D,
+                    t_embedding_B_T_D,
+                    crossattn_emb,
+                    **block_kwargs,
+                )
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x_B_T_H_W_D.device, None, malloc_scope="block")
+            comfy.model_prefetch.malloc_graph_end()
 
         if use_flat_3d:
             x_B_T_H_W_D = x_B_T_H_W_D.reshape(B, T, H, W, D)

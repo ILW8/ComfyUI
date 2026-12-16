@@ -643,9 +643,11 @@ class PromptServer():
                     filename = os.path.basename(filename)
                     file = os.path.join(output_dir, filename)
 
-                if os.path.isfile(file):
+                pending_bytes = nodes.get_pending_save_bytes(file)
+                if pending_bytes is not None or os.path.isfile(file):
+                    _img_src = (lambda: BytesIO(pending_bytes)) if pending_bytes is not None else (lambda: file)
                     if 'preview' in request.rel_url.query:
-                        with Image.open(file) as img:
+                        with Image.open(_img_src()) as img:
                             preview_info = request.rel_url.query['preview'].split(';')
                             image_format = preview_info[0]
                             if image_format not in ['webp', 'jpeg'] or 'a' in request.rel_url.query.get('channel', ''):
@@ -670,7 +672,7 @@ class PromptServer():
                         channel = request.rel_url.query["channel"]
 
                     if channel == 'rgb':
-                        with Image.open(file) as img:
+                        with Image.open(_img_src()) as img:
                             if img.mode == "RGBA":
                                 r, g, b, a = img.split()
                                 new_img = Image.merge('RGB', (r, g, b))
@@ -685,7 +687,7 @@ class PromptServer():
                                                 headers={"Content-Disposition": f"filename=\"{filename}\""})
 
                     elif channel == 'a':
-                        with Image.open(file) as img:
+                        with Image.open(_img_src()) as img:
                             if img.mode == "RGBA":
                                 _, _, _, a = img.split()
                             else:
@@ -700,6 +702,13 @@ class PromptServer():
 
                             return web.Response(body=alpha_buffer.read(), content_type='image/png',
                                                 headers={"Content-Disposition": f"filename=\"{filename}\""})
+
+                    if pending_bytes is not None:
+                        return web.Response(
+                            body=pending_bytes,
+                            content_type=resolved_content_type or 'image/png',
+                            headers={"Content-Disposition": f"filename=\"{filename}\""},
+                        )
                     else:
                         # Use the content type from asset resolution if available,
                         # otherwise guess from the filename.

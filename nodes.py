@@ -4,6 +4,10 @@ import torch
 import os
 import sys
 import json
+from io import BytesIO as _BytesIO
+import atexit
+import threading
+import concurrent.futures
 import glob
 import hashlib
 import inspect
@@ -1666,6 +1670,31 @@ class KSamplerAdvanced:
             disable_noise = True
         return common_ksampler(model, noise_seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, denoise=denoise, disable_noise=disable_noise, start_step=start_at_step, last_step=end_at_step, force_full_denoise=force_full_denoise)
 
+_ASYNC_SAVE_LOCK = threading.Lock()
+_ASYNC_SAVE_PENDING: dict[str, bytes] = {}
+_ASYNC_SAVE_COUNTERS: dict[tuple[str, str], int] = {}
+_ASYNC_SAVE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="comfy_png_save")
+atexit.register(lambda: _ASYNC_SAVE_EXECUTOR.shutdown(wait=True))
+
+
+def get_pending_save_bytes(filepath: str):
+    key = os.path.normcase(os.path.abspath(filepath))
+    with _ASYNC_SAVE_LOCK:
+        return _ASYNC_SAVE_PENDING.get(key)
+
+
+def _flush_pending_save(filepath: str, norm_key: str, data: bytes):
+    try:
+        with open(filepath, "wb") as f:
+            f.write(data)
+    except Exception:
+        logging.exception("Async image save failed for %s", filepath)
+    finally:
+        with _ASYNC_SAVE_LOCK:
+            if _ASYNC_SAVE_PENDING.get(norm_key) is data:
+                del _ASYNC_SAVE_PENDING[norm_key]
+
+
 class SaveImage:
     def __init__(self):
         self.output_dir = folder_paths.get_output_directory()
@@ -1702,6 +1731,10 @@ class SaveImage:
     def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None):
         filename_prefix += self.prefix_append
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0])
+        counter_key = (os.path.normcase(os.path.abspath(full_output_folder)), filename)
+        with _ASYNC_SAVE_LOCK:
+            counter = max(counter, _ASYNC_SAVE_COUNTERS.get(counter_key, 0))
+            _ASYNC_SAVE_COUNTERS[counter_key] = counter + len(images)
         results = list()
         for (batch_number, image) in enumerate(images):
             i = 255. * image.cpu().numpy()
@@ -1717,7 +1750,14 @@ class SaveImage:
 
             filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
             file = f"{filename_with_batch_num}_{counter:05}_.png"
-            img.save(os.path.join(full_output_folder, file), pnginfo=metadata, compress_level=self.compress_level)
+            full_path = os.path.join(full_output_folder, file)
+            buf = _BytesIO()
+            img.save(buf, format="PNG", pnginfo=metadata, compress_level=self.compress_level)
+            png_bytes = buf.getvalue()
+            norm_key = os.path.normcase(os.path.abspath(full_path))
+            with _ASYNC_SAVE_LOCK:
+                _ASYNC_SAVE_PENDING[norm_key] = png_bytes
+            _ASYNC_SAVE_EXECUTOR.submit(_flush_pending_save, full_path, norm_key, png_bytes)
             results.append({
                 "filename": file,
                 "subfolder": subfolder,
