@@ -204,7 +204,7 @@ class Anima(MiniTrainDIT):
             if cache_tag is not None:
                 cache_tag = (cache_tag, text_embeds.dtype, text_embeds.device)
                 for tag, cached_inputs, cached in self._llm_adapter_cache:
-                    if tag == cache_tag and all(a is b or torch.equal(a, b) for a, b in zip(inputs, cached_inputs)):
+                    if tag == cache_tag and all(a is b or (a is not None and b is not None and torch.equal(a, b)) for a, b in zip(inputs, cached_inputs)):
                         return cached
 
             out = self.llm_adapter(text_embeds, text_ids)
